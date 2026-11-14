@@ -11,6 +11,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from filelock import FileLock, Timeout
+
 import config
 import database
 from ai.evaluator import EvaluationError, Evaluator, FatalEvaluationError
@@ -39,6 +41,59 @@ class ScanStats:
     evaluated: int = 0
     price_drops: int = 0
     problems: list[str] = field(default_factory=list)
+
+
+# --- One scan at a time across processes (Streamlit scheduler and REST API) -----------------
+# An OS file lock next to the database: every process sees it and the OS frees it when a process dies,
+# so a crash never leaves a stale lock behind.
+
+
+def try_acquire_scan_lock() -> FileLock | None:
+    """Take the scan lock without waiting; None when another thread or process is scanning."""
+    # A new instance per call: instances never share state, exactly like two separate processes.
+    # thread_local=False lets the API take the lock in a request thread and release it in the scan thread.
+    lock = FileLock(f"{database.db_path()}.scan.lock", thread_local=False)
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        return None
+    return lock
+
+
+def is_scan_locked() -> bool:
+    lock = try_acquire_scan_lock()
+    if lock is None:
+        return True
+    lock.release()
+    return False
+
+
+def run_scan_holding(lock: FileLock) -> ScanStats:
+    """Run one scan with an already acquired lock and release it afterwards, whatever happens."""
+    try:
+        return run_scan_once()
+    finally:
+        lock.release()
+
+
+def run_scan_exclusive() -> ScanStats | None:
+    """Run one scan unless another one is in progress (then return None)."""
+    lock = try_acquire_scan_lock()
+    if lock is None:
+        return None
+    return run_scan_holding(lock)
+
+
+def close_interrupted_scans_if_idle() -> bool:
+    """Close scans left open by a crash – only while nobody scans, so another process's scan stays open."""
+    lock = try_acquire_scan_lock()
+    if lock is None:
+        return False
+    try:
+        database.close_interrupted_scans()
+    finally:
+        lock.release()
+    return True
 
 
 def run_scan_once() -> ScanStats:

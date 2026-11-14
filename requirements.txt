@@ -9,6 +9,7 @@ httpx2>=2.16
 geopy>=2.4
 playwright>=1.50
 apscheduler>=3.10,<4
+filelock>=3.12
 python-dotenv>=1.0
 
 # tests, type checking and git hooks (ruff is installed by pre-commit)

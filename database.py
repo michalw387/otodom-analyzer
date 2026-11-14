@@ -152,6 +152,13 @@ def init_db(db_path: Path | str = config.DB_PATH) -> None:
         _engine = engine
 
 
+def db_path() -> Path:
+    """Path of the database opened by init_db() – other files tied to it (the scan lock) live next to it."""
+    if _engine is None or _engine.url.database is None:
+        raise RuntimeError("Database not initialised – call init_db() first")
+    return Path(_engine.url.database)
+
+
 def _enable_wal(dbapi_connection: Any, _connection_record: Any) -> None:
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA journal_mode=WAL")

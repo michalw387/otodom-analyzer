@@ -16,7 +16,6 @@ log = logging.getLogger(__name__)
 SCAN_JOB_ID = "otodom-scan"
 MANUAL_SCAN_JOB_ID = "otodom-scan-manual"
 
-_scan_lock = threading.Lock()  # one scan at a time, whether scheduled or manual
 _scheduler: BackgroundScheduler | None = None
 _scheduler_lock = threading.Lock()
 
@@ -26,7 +25,7 @@ def ensure_started() -> BackgroundScheduler:
     global _scheduler
     with _scheduler_lock:
         if _scheduler is None:
-            database.close_interrupted_scans()
+            scanner.close_interrupted_scans_if_idle()  # skipped while the REST API is scanning
             interval = database.get_settings()["scan_interval_minutes"]
             scheduler = BackgroundScheduler(
                 job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 600}
@@ -51,15 +50,11 @@ def next_scan_time() -> datetime | None:
 
 
 def is_scan_running() -> bool:
-    """True while a scan runs or a manual scan is queued (so the UI reacts right after the click)."""
-    return _scan_lock.locked() or ensure_started().get_job(MANUAL_SCAN_JOB_ID) is not None
+    """True while a scan runs (here or in the REST API) or a manual scan is queued (so the UI reacts at once)."""
+    return ensure_started().get_job(MANUAL_SCAN_JOB_ID) is not None or scanner.is_scan_locked()
 
 
 def run_scan() -> None:
-    if not _scan_lock.acquire(blocking=False):
+    """One scan at a time across processes – the lock lives in services/scanner.py."""
+    if scanner.run_scan_exclusive() is None:
         log.info("Scan already in progress – skipping")
-        return
-    try:
-        scanner.run_scan_once()
-    finally:
-        _scan_lock.release()
