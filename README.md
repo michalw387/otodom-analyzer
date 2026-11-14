@@ -116,6 +116,12 @@ Interactive documentation (try every endpoint in the browser): <http://127.0.0.1
 | Endpoint | What it does |
 |---|---|
 | `GET /listings` | Offers; filters: `sort`, `min_score`, `only_favorites`, `rejected`, `include_duplicates` |
+| `POST /scans` | Starts a scan in the background (`202`); `409` while a scan is already running |
+| `GET /scans/status` | `{"running": true/false}` |
+
+Only one scan runs at a time, whether it was started by the scheduler, the UI or the API: the lock is a file next
+to the database (`otodom.db.scan.lock`), released by the operating system even if a process crashes.
+Scheduled scans still run only while Streamlit is running.
 
 Like the UI, the API has no login and must listen on `127.0.0.1` only.
 

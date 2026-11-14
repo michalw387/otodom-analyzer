@@ -6,16 +6,21 @@ Interactive docs:                       http://127.0.0.1:8000/docs
 
 from __future__ import annotations
 
+import logging
+import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query, status
+from filelock import FileLock
 from pydantic import BaseModel, ConfigDict
 
 import database
 from services import scanner
+
+log = logging.getLogger(__name__)
 
 # Must match database.SORT_OPTIONS (checked by a test); a Literal lets FastAPI reject other values with 422.
 SortOption = Literal["score", "price", "price_per_m2", "newest"]
@@ -69,6 +74,14 @@ class ListingOut(BaseModel):
     first_seen_at: datetime
 
 
+class ScanStartedOut(BaseModel):
+    status: Literal["started"] = "started"
+
+
+class ScanStatusOut(BaseModel):
+    running: bool
+
+
 # --- Listings -----------------------------------------------------------------------
 
 
@@ -88,3 +101,30 @@ def list_listings(
         rejected=rejected,
         include_duplicates=include_duplicates,
     )
+
+
+# --- Scans --------------------------------------------------------------------------
+
+
+@app.post("/scans", status_code=status.HTTP_202_ACCEPTED, response_model=ScanStartedOut)
+def start_scan() -> ScanStartedOut:
+    """Start one scan in the background; 409 while a scan runs here or in Streamlit."""
+    # The lock is taken here, in the request – not in the thread – so two quick requests can't both start a scan.
+    lock = scanner.try_acquire_scan_lock()
+    if lock is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Skanowanie już trwa")
+    # A scan takes minutes: answer at once (202 Accepted) and scan in a daemon thread that releases the lock.
+    threading.Thread(target=_scan_in_background, args=(lock,), name="api-scan", daemon=True).start()
+    return ScanStartedOut()
+
+
+@app.get("/scans/status", response_model=ScanStatusOut)
+def scan_status() -> ScanStatusOut:
+    return ScanStatusOut(running=scanner.is_scan_locked())
+
+
+def _scan_in_background(lock: FileLock) -> None:
+    try:
+        scanner.run_scan_holding(lock)  # releases the lock whatever happens
+    except Exception:
+        log.exception("Scan started from the REST API failed")

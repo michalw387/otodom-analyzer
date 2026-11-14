@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import get_args
 
 import pytest
@@ -9,6 +11,7 @@ from fastapi.testclient import TestClient
 
 import api
 import database
+from services import scanner
 
 
 @pytest.fixture
@@ -63,3 +66,82 @@ def test_sort_values_match_database_sort_options():
 @pytest.mark.parametrize("params", [{"sort": "foo"}, {"min_score": 101}, {"min_score": "dużo"}])
 def test_invalid_query_params_return_422(client, params):
     assert client.get("/listings", params=params).status_code == 422
+
+
+# --- POST /scans, GET /scans/status -------------------------------------------------
+
+
+class FakeScan:
+    """Replaces scanner.run_scan_once: signals when it starts and waits until the test lets it finish."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.started = threading.Event()
+        self.finish = threading.Event()
+        self.fail = fail
+
+    def __call__(self) -> scanner.ScanStats:
+        self.started.set()
+        assert self.finish.wait(timeout=5), "test never let the fake scan finish"
+        if self.fail:
+            raise RuntimeError("boom")
+        return scanner.ScanStats()
+
+
+def _wait_until_idle() -> None:
+    deadline = time.monotonic() + 5
+    while scanner.is_scan_locked():
+        assert time.monotonic() < deadline, "scan lock was never released"
+        time.sleep(0.01)
+
+
+@pytest.fixture
+def fake_scan(monkeypatch) -> FakeScan:
+    fake = FakeScan()
+    monkeypatch.setattr(scanner, "run_scan_once", fake)
+    return fake
+
+
+def test_start_scan_returns_202_and_runs_scan(client, fake_scan):
+    response = client.post("/scans")
+
+    assert response.status_code == 202
+    assert response.json() == {"status": "started"}
+    assert fake_scan.started.wait(timeout=5)
+    fake_scan.finish.set()
+    _wait_until_idle()
+
+
+def test_second_start_while_running_returns_409(client, fake_scan):
+    assert client.post("/scans").status_code == 202
+    assert fake_scan.started.wait(timeout=5)
+
+    second = client.post("/scans")
+
+    assert second.status_code == 409
+    assert second.json() == {"detail": "Skanowanie już trwa"}
+    assert client.get("/scans/status").json() == {"running": True}
+    fake_scan.finish.set()
+    _wait_until_idle()
+    assert client.get("/scans/status").json() == {"running": False}
+
+
+def test_failed_scan_releases_lock(client, fake_scan):
+    fake_scan.fail = True
+    assert client.post("/scans").status_code == 202
+    assert fake_scan.started.wait(timeout=5)
+
+    fake_scan.finish.set()
+
+    _wait_until_idle()
+    assert client.get("/scans/status").json() == {"running": False}
+
+
+def test_start_scan_returns_409_when_other_process_holds_lock(client, fake_scan):
+    lock = scanner.try_acquire_scan_lock()  # e.g. the Streamlit scheduler is scanning
+    assert lock is not None
+    try:
+        assert client.post("/scans").status_code == 409
+        assert client.get("/scans/status").json() == {"running": True}
+    finally:
+        lock.release()
+    assert not fake_scan.started.is_set()
