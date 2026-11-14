@@ -8,6 +8,7 @@ log messages are English.
 
 - Python 3.14+ (virtualenv in `.venv/`)
 - Streamlit – UI (`app.py`); APScheduler – background scans inside the Streamlit process
+- FastAPI + uvicorn – REST API (`api.py`), a separate process sharing the database
 - SQLite + SQLAlchemy 2.0 ORM (`database.py`)
 - Claude Code CLI (`claude -p`, the user's logged-in subscription – no API key, no Anthropic SDK); answers
   validated with `--json-schema` + Pydantic
@@ -21,6 +22,7 @@ log messages are English.
 source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py                    # UI on http://localhost:8501 (localhost only)
+uvicorn api:app --host 127.0.0.1 --port 8000  # REST API, docs on /docs (localhost only)
 python -m pytest                        # all tests – no network, no real `claude` runs
 mypy                                    # type check, configured in mypy.ini
 .venv/bin/pre-commit install            # once per clone: enable the git pre-commit hook
@@ -40,6 +42,8 @@ python scripts/export_reports.py --help # export best listings to .xlsx / .csv
   Shared by `scheduler.py` and `scripts/`; put scan logic here, not in the UI or the scheduler
 - `services/duplicates.py`, `services/geo.py`, `services/export.py`, `notifications/webhook.py`
 - `formatting.py` – Polish money/number/plural formatting; reuse it instead of re-implementing
+- `api.py` – REST API: a thin HTTP layer over `database` / `services` (no business logic); tests use
+  `TestClient(api.app)` without `with`, so the lifespan never opens the real database
 - `config.py` – defaults, limits, env fallbacks; `database.py` – models, migrations, all queries
 
 ## Coding rules

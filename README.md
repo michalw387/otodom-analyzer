@@ -101,6 +101,24 @@ without additional protection.
 5. Click **🔍 Skanuj i przeanalizuj teraz** (Scan and analyse now). Results appear in the
    **🏆 Najlepsze Oferty** (Best offers) tab.
 
+## REST API
+
+An optional JSON API (FastAPI) for scripts and other apps. It runs as a separate process next to Streamlit and
+uses the same database:
+
+```bash
+source .venv/bin/activate
+uvicorn api:app --host 127.0.0.1 --port 8000   # add --reload while developing
+```
+
+Interactive documentation (try every endpoint in the browser): <http://127.0.0.1:8000/docs>.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /listings` | Offers; filters: `sort`, `min_score`, `only_favorites`, `rejected`, `include_duplicates` |
+
+Like the UI, the API has no login and must listen on `127.0.0.1` only.
+
 ## Notifications
 
 | Channel | Setup |
@@ -249,6 +267,7 @@ otodom-analyzer/
 │   └── export_reports.py # Exporting the best offers to .xlsx / .csv
 ├── scheduler.py          # APScheduler: periodic and manual scans
 ├── app.py                # Streamlit UI
+├── api.py                # REST API (FastAPI)
 ├── start.sh              # App launcher (venv + streamlit run)
 ├── tests/                # pytest tests
 ├── .github/workflows/ci.yml  # CI: pre-commit (ruff, mypy, pytest) on GitHub Actions
