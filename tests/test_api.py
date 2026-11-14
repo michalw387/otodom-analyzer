@@ -25,6 +25,13 @@ def _scored(make_listing, listing_id: int, score: int, **overrides) -> None:
     database.save_evaluation(listing_id, score=score, analysis={"summary": "ok"}, model="claude-haiku-5-5")
 
 
+def test_root_redirects_to_docs(client):
+    response = client.get("/", follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "/docs"
+
+
 # --- GET /listings ----------------------------------------------------------------
 
 

@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, status
+from fastapi.responses import RedirectResponse
 from filelock import FileLock
 from pydantic import BaseModel, ConfigDict
 
@@ -80,6 +81,12 @@ class ScanStartedOut(BaseModel):
 
 class ScanStatusOut(BaseModel):
     running: bool
+
+
+@app.get("/", include_in_schema=False)  # hidden from /docs – it's only a shortcut for people
+def root() -> RedirectResponse:
+    """Opening the bare address in a browser shows the interactive docs (307 Temporary Redirect)."""
+    return RedirectResponse(url="/docs")
 
 
 # --- Listings -----------------------------------------------------------------------
