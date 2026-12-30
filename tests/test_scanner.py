@@ -6,6 +6,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+import config
 import database
 import scheduler
 from ai.evaluator import ConsistencyCheck, Evaluation, EvaluationError, EvaluationResult, FatalEvaluationError
@@ -240,3 +241,127 @@ def test_search_failure_is_recorded(monkeypatch):
 
     scan = database.last_finished_scan()
     assert scan.found == 0 and "Otodom: HTTP 403" in scan.error
+
+
+# --- Alerts that could not be delivered -----------------------------------------------
+
+
+@pytest.fixture
+def flaky(monkeypatch, sent) -> dict[str, Exception | None]:
+    """Notifier.send raises flaky["error"] while it is set; delivered messages land in `sent`."""
+    state: dict[str, Exception | None] = {"error": webhook.NotificationError("ntfy: HTTP 503")}
+
+    def send(_self, notification: webhook.Notification) -> None:
+        if state["error"]:
+            raise state["error"]
+        sent.append(notification)
+
+    monkeypatch.setattr(webhook.Notifier, "send", send)
+    return state
+
+
+@pytest.mark.parametrize("error", [webhook.NotificationError("ntfy: HTTP 503"), RuntimeError("scan died")])
+def test_undelivered_new_listing_alert_is_sent_once_by_a_later_scan(otodom_stub, sent, flaky, error):
+    database.save_settings({"notifications": NTFY_SETTINGS})
+    otodom_stub.prices = {1: 700_000.0}
+    FakeEvaluator.scores = {1: 90}
+    flaky["error"] = error
+    scheduler.run_scan()
+    assert database.get_listing(1).notified_at is None
+
+    flaky["error"] = None
+    scheduler.run_scan()
+    scheduler.run_scan()
+
+    assert [n.title for n in sent] == ["🏠 Nowa oferta 90/100"]
+    assert "✅ Balkon" in sent[0].body
+    assert FakeEvaluator.calls == [1]
+
+
+def test_undelivered_price_drop_is_sent_once_with_the_last_known_price(otodom_stub, sent, flaky):
+    otodom_stub.prices = {1: 700_000.0}
+    scheduler.run_scan()
+    database.save_settings({"notifications": NTFY_SETTINGS})
+    otodom_stub.prices[1] = 650_000.0
+    scheduler.run_scan()
+
+    flaky["error"] = None
+    scheduler.run_scan()
+    scheduler.run_scan()
+
+    assert [n.title for n in sent] == ["📉 Obniżka ceny!"]
+    assert "Z 700\u00a0000\u00a0zł na 650\u00a0000\u00a0zł" in sent[0].body
+
+
+def test_undelivered_price_drop_is_dropped_when_the_price_goes_back_up(otodom_stub, sent, flaky, make_listing):
+    database.add_listing(make_listing(1))
+    database.update_price(1, price=650_000, price_per_m2=None, alert=True)
+    database.update_price(1, price=700_000, price_per_m2=None)
+
+    assert database.pending_price_alerts() == []
+
+
+def test_pending_alerts_skip_rejected_and_stale_listings(otodom_stub, sent, flaky, make_listing):
+    database.save_settings({"notifications": NTFY_SETTINGS})
+    otodom_stub.prices = {1: 700_000.0, 2: 700_000.0}
+    FakeEvaluator.scores = {1: 90, 2: 90}
+    scheduler.run_scan()
+    database.set_flag(1, "rejected", True)
+    long_ago = datetime.now() - timedelta(hours=config.ALERT_RETRY_HOURS + 1)
+    database._update_listing(2, alert_pending_since=long_ago)
+
+    flaky["error"] = None
+    scheduler.run_scan()
+
+    assert sent == []
+
+
+def test_enabling_notifications_does_not_announce_old_listings(otodom_stub, sent):
+    FakeEvaluator.scores = {1: 90, 2: 90}
+    scheduler.run_scan()
+    database.save_settings({"notifications": NTFY_SETTINGS})
+    otodom_stub.prices = {1: 700_000.0, 2: 700_000.0}
+
+    scheduler.run_scan()
+
+    assert sent == []
+
+
+# --- Search pages and broken listings ---------------------------------------------------
+
+
+def test_listings_left_over_by_the_scan_limit_are_fetched_later(otodom_stub, monkeypatch):
+    monkeypatch.setattr(config, "MAX_NEW_LISTINGS_PER_SCAN", 2)
+    pages = {1: [11, 12], 2: [13, 14, 15]}
+
+    def search_page(_client, _filters, page=1):
+        otodom_stub.prices = {i: 700_000.0 for ids in pages.values() for i in ids}
+        return [
+            {"id": i, "url": f"https://www.otodom.pl/pl/oferta/m-ID{i}", "price": 700_000.0, "price_per_m2": None}
+            for i in pages[page]
+        ], 2
+
+    monkeypatch.setattr(scanner.otodom, "search_page", search_page)
+
+    for _ in range(3):
+        scheduler.run_scan()
+
+    assert {listing.id for listing in database.all_listings()} == {11, 12, 13, 14, 15}
+
+
+def test_unexpected_error_in_one_listing_does_not_stop_the_scan(otodom_stub, monkeypatch):
+    fetch = scanner.otodom.fetch_listing
+
+    def fetch_listing(client, url):
+        if url.endswith("ID1"):
+            raise TypeError("unexpected data")
+        return fetch(client, url)
+
+    monkeypatch.setattr(scanner.otodom, "fetch_listing", fetch_listing)
+    otodom_stub.prices = {1: 700_000.0, 2: 700_000.0}
+
+    scheduler.run_scan()
+
+    scan = database.last_finished_scan()
+    assert (scan.new, scan.evaluated) == (1, 1)
+    assert "Nie pobrano ogłoszeń: 1" in scan.error

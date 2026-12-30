@@ -13,7 +13,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import RedirectResponse
 from filelock import FileLock
 from pydantic import BaseModel, ConfigDict
@@ -35,7 +36,16 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     yield
 
 
-app = FastAPI(title="Otodom Analyzer API", lifespan=lifespan)
+def reject_cross_origin(request: Request) -> None:
+    """Browsers send Origin with cross-site POSTs, so another website can't start scans; scripts send none."""
+    origin = request.headers.get("origin")
+    if origin is not None and origin != f"{request.url.scheme}://{request.headers.get('host')}":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Żądanie z innej strony jest niedozwolone")
+
+
+app = FastAPI(title="Otodom Analyzer API", lifespan=lifespan, dependencies=[Depends(reject_cross_origin)])
+# The API has no login: accept only local addresses, so a foreign domain pointed at 127.0.0.1 can't read it.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
 
 # --- Response models ----------------------------------------------------------------
@@ -97,7 +107,10 @@ def list_listings(
     sort: SortOption = "score",
     min_score: Annotated[int | None, Query(ge=0, le=100)] = None,
     only_favorites: bool = False,
-    rejected: Annotated[bool | None, Query(description="true – tylko odrzucone, false – bez odrzuconych")] = None,
+    rejected: Annotated[
+        bool | None,
+        Query(description="true – tylko odrzucone, false – bez odrzuconych"),
+    ] = None,
     include_duplicates: bool = True,
 ) -> list[database.Listing]:
     """Listings with the same filters as the Streamlit list; `rejected` omitted returns all of them."""

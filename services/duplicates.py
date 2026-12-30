@@ -1,8 +1,10 @@
 """Detect the same flat listed several times, e.g. by different real-estate agencies.
 
 Two listings are treated as the same flat when they share the floor, their areas differ by at most
-1 m², their prices by less than 5% and they lie in the same place (street, otherwise district,
-otherwise the whole location label). Groups are transitive; the listing seen first is the primary.
+1 m², their prices by less than 5%, they lie in the same place (street, otherwise district,
+otherwise the whole location label) and no known detail (rooms, building height, build year, market)
+contradicts it: a repeated alert is better than a hidden flat. Groups are transitive, but never contain
+contradicting listings; the listing seen first is the primary.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ AREA_TOLERANCE_M2 = 1.0
 MAX_PRICE_DIFFERENCE = 0.05
 # Otodom coordinates may be approximate, but the same flat is never this far apart.
 MAX_DISTANCE_KM = 1.5
+# Details that must not differ within a group; a missing value contradicts nothing.
+DISTINGUISHING_FIELDS = ("rooms", "building_floors", "build_year", "market")
 
 _PLACE_PREFIXES = re.compile(r"^(ul|ulica|al|aleja|aleje|os|osiedle|pl|plac|rondo)\b\.?\s*")
 
@@ -45,7 +49,12 @@ def is_duplicate(a: Listing, b: Listing) -> bool:
         return False
     if not a.price or not b.price or abs(a.price - b.price) / min(a.price, b.price) >= MAX_PRICE_DIFFERENCE:
         return False
-    return _same_place(a, b)
+    return not _contradict(a, b) and _same_place(a, b)
+
+
+def _contradict(a: Listing, b: Listing) -> bool:
+    pairs = ((getattr(a, field), getattr(b, field)) for field in DISTINGUISHING_FIELDS)
+    return any(x is not None and y is not None and x != y for x, y in pairs)
 
 
 def _same_place(a: Listing, b: Listing) -> bool:
@@ -75,6 +84,7 @@ def _city(listing: Listing) -> str | None:
 def find_duplicates(listings: Sequence[Listing]) -> dict[int, int]:
     """Return {duplicate_id: primary_id} for every listing that belongs to a group of 2+ listings."""
     parent = {listing.id: listing.id for listing in listings}
+    groups = {listing.id: [listing] for listing in listings}  # root ID -> members
 
     def root(listing_id: int) -> int:
         while parent[listing_id] != listing_id:
@@ -88,17 +98,19 @@ def find_duplicates(listings: Sequence[Listing]) -> dict[int, int]:
         if listing.floor and listing.area is not None and listing.price:
             by_floor[listing.floor].append(listing)
     for same_floor in by_floor.values():
-        same_floor.sort(key=lambda listing: listing.area or 0.0)
+        same_floor.sort(key=lambda listing: (listing.area or 0.0, listing.id))
         for i, a in enumerate(same_floor):
             for b in same_floor[i + 1 :]:
                 if (b.area or 0.0) - (a.area or 0.0) > AREA_TOLERANCE_M2:
                     break
-                if is_duplicate(a, b):
-                    parent[root(b.id)] = root(a.id)
-
-    groups: dict[int, list[Listing]] = defaultdict(list)
-    for listing in listings:
-        groups[root(listing.id)].append(listing)
+                root_a, root_b = root(a.id), root(b.id)
+                if root_a == root_b or not is_duplicate(a, b):
+                    continue
+                # A listing with missing details could match two different flats - don't let it join them.
+                if any(_contradict(x, y) for x in groups[root_a] for y in groups[root_b]):
+                    continue
+                parent[root_b] = root_a
+                groups[root_a] += groups.pop(root_b)
 
     primary_of: dict[int, int] = {}
     for members in groups.values():

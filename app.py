@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import streamlit as st
@@ -19,6 +19,8 @@ from notifications import webhook
 from scraper.otodom import BASE_URL, LOCATION_PATTERN, MARKETS, MAX_ROOMS, RADIUS_OPTIONS_KM
 from services import export, geo
 
+type Message = tuple[Literal["success", "info", "warning"], str]
+
 config.configure_logging()
 
 st.set_page_config(page_title="Otodom Analyzer", page_icon="🏠", layout="wide")
@@ -28,6 +30,7 @@ scheduler.ensure_started()
 
 PAGE_SIZE = 20
 EXPORT_SELECTION = "export_selection"
+SETTINGS_MESSAGES = "settings_messages"  # shown after the rerun that follows saving
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|$~<>])")
 
 # White text on these backgrounds keeps sufficient contrast in both light and dark themes.
@@ -85,6 +88,7 @@ def as_int(value: Any) -> int | None:
 
 @st.fragment(run_every="15s")
 def status_bar() -> None:
+    full_run = st.session_state.pop("full_run", False)
     running = scheduler.is_scan_running()
     last = database.last_finished_scan()
     info_col, button_col = st.columns([4, 1], vertical_alignment="center")
@@ -115,11 +119,13 @@ def status_bar() -> None:
             scheduler.trigger_scan_now()
             st.rerun(scope="fragment")
 
-    # Once a newer scan has finished, rerun the whole app so the listings refresh.
+    # Once a newer scan has finished, rerun the whole app so the listings refresh - but never during a full run:
+    # it refreshes them anyway, and a rerun here would discard a button click handled further down the page.
     last_id = last.id if last else None
     if st.session_state.setdefault("seen_scan_id", last_id) != last_id:
         st.session_state.seen_scan_id = last_id
-        st.rerun()
+        if not full_run:
+            st.rerun()
 
 
 def token_usage_text(settings: dict[str, Any]) -> str:
@@ -464,12 +470,15 @@ def settings_tab() -> None:
         notify_col, channel_col, threshold_col = st.columns([1, 1, 2], vertical_alignment="bottom")
         notify_enabled = notify_col.toggle("Włącz powiadomienia", notifications["enabled"])
         channels = list(webhook.CHANNELS)
-        channel = channel_col.selectbox(
-            "Kanał",
-            channels,
-            index=option_index(channels, notifications["channel"]),
-            format_func=lambda key: webhook.CHANNELS[key],
-        ) or channels[0]
+        channel = (
+            channel_col.selectbox(
+                "Kanał",
+                channels,
+                index=option_index(channels, notifications["channel"]),
+                format_func=lambda key: webhook.CHANNELS[key],
+            )
+            or channels[0]
+        )
         min_notify_score = threshold_col.slider(
             "Powiadamiaj o nowych ofertach z oceną AI od", 50, 100, int(notifications["min_score"])
         )
@@ -501,12 +510,15 @@ def settings_tab() -> None:
         )
         model_col, interval_col, tokens_col = st.columns(3)
         models = list(config.AI_MODELS)
-        model = model_col.selectbox(
-            "Model AI",
-            models,
-            index=option_index(models, settings["ai_model"]),
-            format_func=lambda key: config.AI_MODELS[key],
-        ) or models[0]
+        model = (
+            model_col.selectbox(
+                "Model AI",
+                models,
+                index=option_index(models, settings["ai_model"]),
+                format_func=lambda key: config.AI_MODELS[key],
+            )
+            or models[0]
+        )
         interval = interval_col.selectbox(
             "Automatyczne skanowanie co",
             config.SCAN_INTERVALS_MINUTES,
@@ -561,6 +573,7 @@ def settings_tab() -> None:
         for error in errors:
             st.error(error)
         if not errors:
+            new_target, messages = resolve_target(target, target_label, target_address, travel_mode)
             database.save_settings(
                 {
                     "filters": new_filters,
@@ -569,12 +582,18 @@ def settings_tab() -> None:
                     "scan_interval_minutes": interval,
                     "daily_token_limit": token_limit,
                     "notifications": new_notifications,
-                    "target": resolve_target(target, target_label, target_address, travel_mode),
+                    "target": new_target,
                 }
             )
             if interval != settings["scan_interval_minutes"]:
                 scheduler.reschedule(interval)
-            st.success("Zapisano. Nowe ustawienia zostaną użyte przy najbliższym skanowaniu.")
+            messages.append(("success", "Zapisano. Nowe ustawienia zostaną użyte przy najbliższym skanowaniu."))
+            # The saved values are the new defaults of the form fields, which makes them new widgets for
+            # Streamlit. Redraw the form now - otherwise the next edit would go to the old ones and be lost.
+            st.session_state[SETTINGS_MESSAGES] = messages
+            st.rerun()
+    for kind, message in st.session_state.pop(SETTINGS_MESSAGES, []):
+        {"success": st.success, "info": st.info, "warning": st.warning}[kind](message)
     usage_caption.caption(token_usage_text(database.get_settings()))
 
     st.divider()
@@ -605,8 +624,10 @@ def diagnostics_section() -> None:
         if status.error:
             st.error(f"❌ {md(status.error)}")
         elif not status.logged_in:
-            st.warning(f"⚠️ Claude Code {md(status.version or '')} działa, ale nie jest zalogowany – "
-                       "uruchom w terminalu `claude auth login`.")
+            st.warning(
+                f"⚠️ Claude Code {md(status.version or '')} działa, ale nie jest zalogowany – "
+                "uruchom w terminalu `claude auth login`."
+            )
         else:
             account = ", ".join(part for part in (status.auth_method, status.subscription) if part)
             st.success(f"✅ Claude Code {md(status.version or '')} działa i jest zalogowany ({md(account)}).")
@@ -621,22 +642,30 @@ def send_test_notification(notification_settings: dict[str, Any]) -> None:
         st.success(f"Wysłano powiadomienie testowe przez {webhook.CHANNELS[notification_settings['channel']]}.")
 
 
-def resolve_target(current: dict[str, Any], label: str, address: str, mode: str) -> dict[str, Any]:
-    """Geocode the target address only when it changed (Nominatim allows ~1 request per second)."""
+def resolve_target(
+    current: dict[str, Any], label: str, address: str, mode: str
+) -> tuple[dict[str, Any], list[Message]]:
+    """The target to save and messages for the user.
+
+    The address is geocoded only when it changed (Nominatim allows ~1 request per second).
+    """
+    messages: list[Message] = []
     address = address.strip()
     target = {**current, "label": label.strip() or "Cel", "address": address, "mode": mode}
     if address == current["address"] and (current["latitude"] is not None or not address):
-        return target
+        return target, messages
     target.update(latitude=None, longitude=None, resolved_address="")
     if address:
         try:
             found = geo.geocode(address)
         except geo.GeocodingError as exc:
-            st.warning(f"{exc}. Odległości nie będą liczone, dopóki adres nie zostanie rozpoznany.")
+            messages.append(
+                ("warning", f"{exc}. Odległości nie będą liczone, dopóki adres nie zostanie rozpoznany.")
+            )
         else:
             target.update(latitude=found.latitude, longitude=found.longitude, resolved_address=found.display_name)
-            st.info(f"📌 Rozpoznano adres: {md(found.display_name)}")
-    return target
+            messages.append(("info", f"📌 Rozpoznano adres: {md(found.display_name)}"))
+    return target, messages
 
 
 def validate_filters(filters: dict[str, Any]) -> list[str]:
@@ -669,6 +698,7 @@ def criteria_from_frame(frame: pd.DataFrame) -> list[dict[str, str]]:
 
 st.title("🏠 Otodom Analyzer")
 st.caption("Osobisty asystent wyszukiwania mieszkań – monitoruje Otodom.pl i ocenia oferty z pomocą AI.")
+st.session_state["full_run"] = True  # not set when only the status bar fragment reruns
 status_bar()
 
 best_tab, settings_tab_, archive_tab_ = st.tabs(

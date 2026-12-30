@@ -17,7 +17,7 @@ from services import scanner
 @pytest.fixture
 def client(db) -> TestClient:
     # No `with TestClient(...)`: that would run the app's lifespan, which opens the real data/otodom.db.
-    return TestClient(api.app)
+    return TestClient(api.app, base_url="http://127.0.0.1:8000")
 
 
 def _scored(make_listing, listing_id: int, score: int, **overrides) -> None:
@@ -30,6 +30,30 @@ def test_root_redirects_to_docs(client):
 
     assert response.status_code == 307
     assert response.headers["location"] == "/docs"
+
+
+# --- Requests from other websites ---------------------------------------------------
+
+
+def test_foreign_host_is_rejected(client):
+    """DNS rebinding: another site's domain that resolves to 127.0.0.1."""
+    assert client.get("/listings", headers={"Host": "evil.example:8000"}).status_code == 400
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "http://127.0.0.1:9999", "null"])
+def test_foreign_origin_cannot_start_a_scan(client, fake_scan, origin):
+    fake_scan.finish.set()
+
+    assert client.post("/scans", headers={"Origin": origin}).status_code == 403
+    assert not fake_scan.started.is_set()
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8000", "localhost:8000"])
+def test_own_docs_page_can_start_a_scan(client, fake_scan, host):
+    fake_scan.finish.set()
+
+    assert client.post("/scans", headers={"Host": host, "Origin": f"http://{host}"}).status_code == 202
+    _wait_until_idle()
 
 
 # --- GET /listings ----------------------------------------------------------------

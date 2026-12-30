@@ -148,3 +148,10 @@ def test_webhook_url_falls_back_to_env(monkeypatch):
 def test_from_settings_rejects_incomplete_configuration():
     with pytest.raises(webhook.NotificationError, match="URL"):
         webhook.Notifier.from_settings({"channel": "discord", "webhook_url": ""})
+
+
+def test_invalid_webhook_port_is_a_notification_error():
+    notifier, _ = _notifier("ntfy", ok, webhook_url="https://ntfy.sh:abc/topic")
+
+    with pytest.raises(webhook.NotificationError):
+        notifier.send(webhook.test_message())

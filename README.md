@@ -123,7 +123,8 @@ Only one scan runs at a time, whether it was started by the scheduler, the UI or
 to the database (`otodom.db.scan.lock`), released by the operating system even if a process crashes.
 Scheduled scans still run only while Streamlit is running.
 
-Like the UI, the API has no login and must listen on `127.0.0.1` only.
+Like the UI, the API has no login and must listen on `127.0.0.1` only. It answers only requests addressed to
+`127.0.0.1` or `localhost` and rejects requests sent by other websites (`Origin` header).
 
 ## Notifications
 
@@ -141,11 +142,14 @@ Like the UI, the API has no login and must listen on `127.0.0.1` only.
   contacted, and those scoring at or above the notification threshold) that have dropped off the first result
   pages are checked directly – at most 10 per scan, each at most once a day.
 
+- **Failed delivery**: an alert that could not be sent is retried by the next scans for up to 48 hours.
+
 ## Duplicates
 
 Two offers are considered the same flat when they are on the same floor, their area differs by at most 1 m², their
 price differs by less than 5% and they are in the same place: on the same street (or, when one of them doesn't
 give it, in the same district), in the same city and no more than 1.5 km apart (based on Otodom coordinates).
+Offers whose number of rooms, building height, build year or market are both known and differ are never grouped.
 A group is shown as the card of the earliest found offer with an expandable list of the other listings (price,
 score, link). Offers saved before this version have no street or district – their full location is compared
 instead.
@@ -190,8 +194,8 @@ Polish Excel. Listing texts in exports are protected against formula injection.
 1. **Search** – `scraper/otodom.py` builds a results URL sorted by newest and reads the data from the page's
    embedded `__NEXT_DATA__` JSON (Next.js). Requests are sent with `curl_cffi`, which reproduces the TLS
    fingerprint and headers of a real browser (Chrome / Edge / Safari / Firefox, picked at random per scan), with
-   1.5–4 s delays, retries on 429/5xx and a Playwright fallback on 403. At most 2 result pages are checked; the
-   scan stops early when a page contains nothing new.
+   1.5-4 s delays, retries on 429/5xx and a Playwright fallback on 403. At most 2 result pages are checked per
+   scan; listings left over by the per-scan limit are picked up by the next one.
 2. **Price changes and new offers** – prices of known offers are compared with the results list (and re-checked
    for watched offers); new listings (at most 30 per scan) are downloaded in full.
 3. **Duplicates** – after each scan, duplicate groups are recalculated for the whole database.

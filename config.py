@@ -37,6 +37,8 @@ MAX_AI_ATTEMPTS = 3
 # days, so their detail pages are re-checked for price changes – a few per scan, each at most daily.
 MAX_PRICE_RECHECKS_PER_SCAN = 10
 PRICE_RECHECK_INTERVAL_HOURS = 24
+# An alert that could not be delivered is retried by the next scans, but not after it has gone stale.
+ALERT_RETRY_HOURS = 48
 REQUEST_DELAY_SECONDS = (1.5, 4.0)
 
 CRITERION_WEIGHTS = ["Niska", "Średnia", "Wysoka", "Krytyczna"]

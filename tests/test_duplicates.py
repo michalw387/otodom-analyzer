@@ -55,6 +55,10 @@ def test_same_flat_from_another_agency_is_a_duplicate(flat):
         {"street": "Sobieskiego"},
         {"price": None},
         {"location": "Kraków, Podgórze, Iberyjska"},  # same street name, other city
+        {"rooms": 3},
+        {"building_floors": 12},
+        {"build_year": 2025},
+        {"market": "pierwotny"},
     ],
 )
 def test_different_flats_are_not_duplicates(flat, difference):
@@ -88,6 +92,17 @@ def test_groups_are_transitive_and_the_first_seen_listing_is_primary(flat):
     ]
 
     assert duplicates.find_duplicates(listings) == {2: 1, 3: 1, 4: 1}
+
+
+@pytest.mark.parametrize("field", ["rooms", "building_floors", "build_year", "market"])
+def test_unknown_details_do_not_rule_out_a_match(flat, field):
+    assert duplicates.is_duplicate(flat(1), flat(2, **{field: None}))
+
+
+def test_a_listing_with_unknown_details_does_not_link_two_different_flats(flat):
+    listings = [flat(1, area=50.0, rooms=2), flat(2, area=50.4, rooms=None), flat(3, area=50.8, rooms=3)]
+
+    assert duplicates.find_duplicates(listings) == {2: 1}
 
 
 def test_refresh_duplicates_updates_the_database(db, make_listing):
