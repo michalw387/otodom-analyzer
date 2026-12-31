@@ -163,6 +163,54 @@ def test_parse_listing_without_ad_raises():
         otodom.parse_listing({"props": {"pageProps": {}}}, "https://www.otodom.pl/pl/oferta/x")
 
 
+@pytest.mark.parametrize(
+    "broken",
+    [None, "text", {"estate": "FLAT", "href": "[lang]/ad/x", "id": None, "slug": "x"},
+     {"estate": "FLAT", "href": "[lang]/ad/x", "id": 7}],
+)
+def test_broken_search_item_is_skipped(broken):
+    good = {"id": 1, "slug": "a-ID1", "estate": "FLAT", "href": "[lang]/ad/a-ID1"}
+    data = {"props": {"pageProps": {"data": {"searchAds": {"items": [broken, good]}}}}}
+
+    results, _ = otodom.parse_search_results(data)
+
+    assert [item["id"] for item in results] == [1]
+
+
+@pytest.mark.parametrize("search_ads", [None, [], {"items": 5}])
+def test_unexpected_search_structure_raises_parse_error(search_ads):
+    with pytest.raises(otodom.ParseError):
+        otodom.parse_search_results({"props": {"pageProps": {"data": {"searchAds": search_ads}}}})
+
+
+def _parse_ad(**fields):
+    return otodom.parse_listing({"props": {"pageProps": {"ad": {"id": 1, **fields}}}}, "https://www.otodom.pl/x")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"images": [None]},
+        {"characteristics": [None]},
+        {"location": {"reverseGeocoding": {"locations": [None]}}},
+        {"location": {"address": {"street": "Puławska"}}},
+        {"attributes": {"rooms_num": "inf"}},
+        {"location": {"coordinates": {"latitude": 152.0, "longitude": 21.0}}},
+    ],
+)
+def test_malformed_optional_data_is_ignored(fields):
+    listing = _parse_ad(title="Mieszkanie", **fields)
+
+    assert listing["title"] == "Mieszkanie"
+    assert listing["image_url"] is None and listing["rooms"] is None and listing["latitude"] is None
+
+
+@pytest.mark.parametrize("fields", [{"title": 5}, {"description": {"a": 1}}, {"attributes": {"heating": [{}]}}])
+def test_unusable_listing_raises_parse_error(fields):
+    with pytest.raises(otodom.ParseError):
+        _parse_ad(**fields)
+
+
 def test_extract_next_data_missing_raises():
     with pytest.raises(otodom.ParseError):
         otodom.extract_next_data("<html><body>Access denied</body></html>")

@@ -8,6 +8,8 @@ the scraper far more resilient to visual redesigns.
 from __future__ import annotations
 
 import json
+import logging
+import math
 import re
 from datetime import datetime
 from typing import Any
@@ -17,6 +19,8 @@ from bs4 import BeautifulSoup, SoupStrainer
 from curl_cffi import requests as curl_requests
 
 from scraper.utils import ScraperError, fetch_html
+
+log = logging.getLogger(__name__)
 
 BASE_URL = "https://www.otodom.pl"
 SEARCH_PATH = "/pl/wyniki/sprzedaz/mieszkanie/"
@@ -42,6 +46,8 @@ _HEATING = {
 }
 _MARKET_LABELS = {"primary": "pierwotny", "secondary": "wtórny"}
 _SKIPPED_LOCATION_LEVELS = {"voivodeship", "county", "municipality"}
+# What mapping code raises on data of an unexpected shape.
+_MALFORMED_DATA_ERRORS = (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError)
 
 
 class ParseError(ScraperError):
@@ -101,25 +107,34 @@ def search_page(
 def parse_search_results(next_data: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
     try:
         search_ads = next_data["props"]["pageProps"]["data"]["searchAds"]
-    except (KeyError, TypeError) as exc:
+        items = list(search_ads.get("items") or [])
+        total_pages = int((search_ads.get("pagination") or {}).get("totalPages") or 1)
+    except _MALFORMED_DATA_ERRORS as exc:
         raise ParseError("Nieoczekiwana struktura strony wyników Otodom") from exc
 
     results = []
-    for item in search_ads.get("items") or []:
-        # Otodom interleaves recommendations and developer projects – they have another type or link.
-        if item.get("estate") != "FLAT" or not str(item.get("href", "")).startswith("[lang]/ad/"):
+    for item in items:
+        try:
+            summary = _search_summary(item)
+        except _MALFORMED_DATA_ERRORS as exc:
+            log.warning("Skipping a malformed search result: %r", exc)
             continue
-        results.append(
-            {
-                "id": int(item["id"]),
-                "url": f"{BASE_URL}/pl/oferta/{item['slug']}",
-                # Search results carry the current price – enough to detect price changes of known listings.
-                "price": None if item.get("hidePrice") else _money_value(item.get("totalPrice")),
-                "price_per_m2": _money_value(item.get("pricePerSquareMeter")),
-            }
-        )
-    total_pages = (search_ads.get("pagination") or {}).get("totalPages") or 1
+        if summary:
+            results.append(summary)
     return results, total_pages
+
+
+def _search_summary(item: dict[str, Any]) -> dict[str, Any] | None:
+    # Otodom interleaves recommendations and developer projects – they have another type or link.
+    if item.get("estate") != "FLAT" or not str(item.get("href", "")).startswith("[lang]/ad/"):
+        return None
+    return {
+        "id": int(item["id"]),
+        "url": f"{BASE_URL}/pl/oferta/{item['slug']}",
+        # Search results carry the current price – enough to detect price changes of known listings.
+        "price": None if item.get("hidePrice") else _money_value(item.get("totalPrice")),
+        "price_per_m2": _money_value(item.get("pricePerSquareMeter")),
+    }
 
 
 # --- Listing -------------------------------------------------------------------
@@ -136,10 +151,16 @@ def parse_listing(next_data: dict[str, Any], url: str) -> dict[str, Any]:
         listing_id = int(ad["id"])
     except (KeyError, TypeError, ValueError) as exc:
         raise ParseError(f"Brak danych ogłoszenia: {url}") from exc
+    try:
+        return _map_listing(ad, listing_id, url)
+    except _MALFORMED_DATA_ERRORS as exc:
+        raise ParseError(f"Nieoczekiwany format danych ogłoszenia: {url}") from exc
 
-    attrs = dict(ad.get("attributes") or {})
+
+def _map_listing(ad: dict[str, Any], listing_id: int, url: str) -> dict[str, Any]:
+    attrs = dict(_as_dict(ad.get("attributes")))
     # "characteristics" fills in parameters missing from "attributes" (e.g. price and rent).
-    for item in ad.get("characteristics") or []:
+    for item in _dicts(ad.get("characteristics")):
         if item.get("key"):
             attrs.setdefault(item["key"], item.get("value"))
 
@@ -148,9 +169,9 @@ def parse_listing(next_data: dict[str, Any], url: str) -> dict[str, Any]:
     price_per_m2 = _to_float(attrs.get("price_per_m"))
     if price_per_m2 is None and price and area:
         price_per_m2 = round(price / area, 2)
-    images = ad.get("images") or []
-    location = ad.get("location") or {}
-    coordinates = location.get("coordinates") or {}
+    images = _dicts(ad.get("images"))
+    location = _as_dict(ad.get("location"))
+    coordinates = _as_dict(location.get("coordinates"))
 
     return {
         "id": listing_id,
@@ -168,9 +189,9 @@ def parse_listing(next_data: dict[str, Any], url: str) -> dict[str, Any]:
         "market": _translate(_MARKET_LABELS, attrs.get("market")),
         "location": _location_label(location),
         "district": _district(location),
-        "street": (((location.get("address") or {}).get("street")) or {}).get("name") or None,
-        "latitude": _to_float(coordinates.get("latitude")),
-        "longitude": _to_float(coordinates.get("longitude")),
+        "street": _street(location).get("name") or None,
+        "latitude": _coordinate(coordinates.get("latitude"), limit=90),
+        "longitude": _coordinate(coordinates.get("longitude"), limit=180),
         "description": html_to_text(ad.get("description") or ""),
         "image_url": (images[0].get("medium") or images[0].get("large")) if images else None,
         "attributes": attrs,
@@ -204,17 +225,39 @@ def html_to_text(html: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    """The dict entries of a list; anything else is ignored."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _street(location: dict[str, Any]) -> dict[str, Any]:
+    return _as_dict(_as_dict(location.get("address")).get("street"))
+
+
+def _location_levels(location: dict[str, Any]) -> list[dict[str, Any]]:
+    return _dicts(_as_dict(location.get("reverseGeocoding")).get("locations"))
+
+
+def _coordinate(value: Any, *, limit: float) -> float | None:
+    number = _to_float(value)
+    return number if number is not None and abs(number) <= limit else None
+
+
 def _location_label(location: dict[str, Any]) -> str | None:
-    levels = (location.get("reverseGeocoding") or {}).get("locations") or []
+    levels = _location_levels(location)
     parts = [lvl.get("name") for lvl in levels if lvl.get("locationLevel") not in _SKIPPED_LOCATION_LEVELS]
-    street = ((location.get("address") or {}).get("street")) or {}
+    street = _street(location)
     if street.get("name"):
         parts.append(" ".join(str(p) for p in (street["name"], street.get("number")) if p))
     return ", ".join(p for p in parts if p) or None
 
 
 def _district(location: dict[str, Any]) -> str | None:
-    levels = (location.get("reverseGeocoding") or {}).get("locations") or []
+    levels = _location_levels(location)
     return next((lvl.get("name") for lvl in levels if lvl.get("locationLevel") == "district"), None)
 
 
@@ -240,9 +283,10 @@ def _translate(mapping: dict[str, str], value: Any) -> str | None:
 
 def _to_float(value: Any) -> float | None:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _to_int(value: Any) -> int | None:

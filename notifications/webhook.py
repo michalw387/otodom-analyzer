@@ -146,7 +146,7 @@ class Notifier:
         client = self._client or httpx.Client(timeout=10.0)
         try:
             response = client.post(url, json=payload)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # Never include the URL – for Telegram it contains the bot token.
             raise NotificationError(f"{CHANNELS[self.channel]}: błąd połączenia ({type(exc).__name__})") from exc
         finally:

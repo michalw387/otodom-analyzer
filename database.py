@@ -10,12 +10,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+from filelock import FileLock
 from sqlalchemy import (
     JSON,
     ColumnElement,
     CursorResult,
     Engine,
     Text,
+    case,
     create_engine,
     delete,
     event,
@@ -32,6 +34,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 import config
 
+INIT_LOCK_TIMEOUT_SECONDS = 60
 FLAGS = ("favorite", "rejected", "contacted")
 # Settings no longer used – removed on start-up (anthropic_api_key: AI now runs through Claude Code).
 OBSOLETE_SETTINGS = ("anthropic_api_key",)
@@ -98,6 +101,9 @@ class Listing(Base):
     duplicate_of: Mapped[int | None]  # ID of the group's primary listing
     notified_at: Mapped[datetime | None]
     price_checked_at: Mapped[datetime | None]
+    # Alerts waiting for delivery, stored together with the score or price so a failed send is never forgotten.
+    alert_pending_since: Mapped[datetime | None]  # "new listing" alert
+    price_alert_from: Mapped[float | None]  # "price drop" alert: the last price the buyer knows about
 
 
 class ScanRun(Base):
@@ -144,12 +150,21 @@ def init_db(db_path: Path | str = config.DB_PATH) -> None:
             f"sqlite:///{db_path}", connect_args={"check_same_thread": False, "timeout": 30}
         )
         event.listen(engine, "connect", _enable_wal)
-        Base.metadata.create_all(engine)
-        _add_missing_columns(engine)
-        with engine.begin() as connection:
-            connection.execute(delete(Setting).where(Setting.key.in_(OBSOLETE_SETTINGS)))
+        # Streamlit and the REST API may start together: only one process at a time may set up the schema.
+        with FileLock(f"{db_path}.init.lock", timeout=INIT_LOCK_TIMEOUT_SECONDS):
+            Base.metadata.create_all(engine)
+            _add_missing_columns(engine)
+            with engine.begin() as connection:
+                connection.execute(delete(Setting).where(Setting.key.in_(OBSOLETE_SETTINGS)))
         _Session.configure(bind=engine)
         _engine = engine
+
+
+def db_path() -> Path:
+    """Path of the database opened by init_db() – other files tied to it (the scan lock) live next to it."""
+    if _engine is None or _engine.url.database is None:
+        raise RuntimeError("Database not initialised – call init_db() first")
+    return Path(_engine.url.database)
 
 
 def _enable_wal(dbapi_connection: Any, _connection_record: Any) -> None:
@@ -229,14 +244,19 @@ def all_listings() -> list[Listing]:
         return list(session.scalars(select(Listing)))
 
 
-def update_price(listing_id: int, *, price: float, price_per_m2: float | None) -> None:
-    """Store a new price and remember the previous one (the SET clause reads the old row values)."""
+def update_price(listing_id: int, *, price: float, price_per_m2: float | None, alert: bool = False) -> None:
+    """Store a new price and remember the previous one (the SET clause reads the old row values).
+
+    alert=True queues a price-drop alert; an undelivered one is cancelled once the price is back up.
+    """
+    known_price = func.coalesce(Listing.price_alert_from, Listing.price) if alert else Listing.price_alert_from
     _update_listing(
         listing_id,
         previous_price=Listing.price,
         price=price,
         price_per_m2=price_per_m2 if price_per_m2 is not None else func.round(price / Listing.area, 2),
         price_changed_at=datetime.now(),
+        price_alert_from=case((known_price > price, known_price), else_=None),
     )
 
 
@@ -279,7 +299,11 @@ def listings_to_evaluate(limit: int) -> list[Listing]:
         return list(session.scalars(statement))
 
 
-def save_evaluation(listing_id: int, *, score: int, analysis: dict[str, Any], model: str) -> None:
+def save_evaluation(
+    listing_id: int, *, score: int, analysis: dict[str, Any], model: str, alert: bool = False
+) -> None:
+    """alert=True also queues a "new listing" alert, in the same transaction as the score."""
+    queued = {"alert_pending_since": datetime.now()} if alert else {}
     _update_listing(
         listing_id,
         score=score,
@@ -287,6 +311,7 @@ def save_evaluation(listing_id: int, *, score: int, analysis: dict[str, Any], mo
         ai_model=model,
         evaluated_at=datetime.now(),
         ai_error=None,
+        **queued,
     )
 
 
@@ -374,7 +399,37 @@ def duplicate_members() -> dict[int, list[Listing]]:
 
 
 def mark_notified(listing_id: int) -> None:
-    _update_listing(listing_id, notified_at=datetime.now())
+    _update_listing(listing_id, notified_at=datetime.now(), alert_pending_since=None)
+
+
+def clear_price_alert(listing_id: int) -> None:
+    _update_listing(listing_id, price_alert_from=None)
+
+
+def drop_stale_alerts() -> None:
+    """Forget undelivered alerts older than config.ALERT_RETRY_HOURS."""
+    cutoff = datetime.now() - timedelta(hours=config.ALERT_RETRY_HOURS)
+    with _Session.begin() as session:
+        session.execute(update(Listing).where(Listing.alert_pending_since < cutoff).values(alert_pending_since=None))
+        session.execute(
+            update(Listing)
+            .where(Listing.price_alert_from.is_not(None), Listing.price_changed_at < cutoff)
+            .values(price_alert_from=None)
+        )
+
+
+def pending_new_listing_alerts(min_score: int) -> list[Listing]:
+    statement = select(Listing).where(
+        Listing.alert_pending_since.is_not(None), Listing.rejected.is_(False), Listing.score >= min_score
+    )
+    with _Session() as session:
+        return list(session.scalars(statement.order_by(Listing.alert_pending_since)))
+
+
+def pending_price_alerts() -> list[Listing]:
+    statement = select(Listing).where(Listing.price_alert_from.is_not(None), Listing.rejected.is_(False))
+    with _Session() as session:
+        return list(session.scalars(statement.order_by(Listing.price_changed_at)))
 
 
 def group_already_notified(listing_id: int) -> bool:
